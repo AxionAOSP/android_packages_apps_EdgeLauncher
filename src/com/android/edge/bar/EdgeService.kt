@@ -36,11 +36,13 @@ import android.os.Looper
 import android.os.ServiceManager
 import android.os.UserHandle
 import android.provider.Settings
+import android.view.CompositionSamplingListener
 import android.view.Display
+import android.view.SurfaceControl
 import android.view.View
+import android.view.ViewRootImpl
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
-import androidx.appcompat.content.res.AppCompatResources
 import com.android.axion.compose.preferences.SettingsFlow
 import com.android.axion.compose.preferences.SettingsType
 import com.android.internal.policy.SystemBarUtils
@@ -81,6 +83,9 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
     private lateinit var taskStackListener: FreeformTaskStackListener
 
     private var idleJob: Job? = null
+    private var samplingListener: CompositionSamplingListener? = null
+    private var samplingRegistered = false
+    private var samplingSurfaceCallback: ViewRootImpl.SurfaceChangedCallback? = null
     private var gameBarActive = false
     private var gamingModeJob: Job? = null
 
@@ -100,9 +105,7 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
     
     private val sideLineView by lazy {
         val gestureManager = MGestureManager(this@EdgeService, GestureListener(this@EdgeService))
-        View(this).apply {
-            background = AppCompatResources.getDrawable(this@EdgeService, R.drawable.ic_line)
-            excludeFromScreenshots()
+        SidelineView(this@EdgeService).apply {
             setOnTouchListener { _, event ->
                 gestureManager.onTouchEvent(event)
                 animate().alpha(ACTIVE_ALPHA).setDuration(FADE_DURATION).start()
@@ -287,6 +290,8 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
         }
         
         removeView(force = true)
+        samplingListener?.destroy()
+        samplingListener = null
         serviceStarted = false
         activityManager.unregisterUserSwitchObserver(userSwitchObserver)
         serviceJob.cancel()
@@ -338,6 +343,7 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
             try {
                 windowManager.addView(sideLineView, wmLayoutParams)
                 isSidelineVisible = true
+                registerSidelineSampling()
                 idleJob?.cancel()
                 idleJob = mainScope.launch {
                     delay(IDLE_TIMEOUT)
@@ -369,7 +375,12 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
             wmLayoutParams.flags and LayoutParams.FLAG_LAYOUT_NO_LIMITS.inv() or LayoutParams.FLAG_LAYOUT_IN_SCREEN
         }
 
-        if (isSidelineVisible) updateViewLayout()
+        if (isSidelineVisible) {
+            updateViewLayout()
+            if (!isSidebarVisible) {
+                registerSidelineSampling()
+            }
+        }
     }
 
     private fun updateViewLayout() {
@@ -382,6 +393,7 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
 
     private fun removeView(force: Boolean = false) {
         if (!isSidelineVisible && !force) return
+        unregisterSidelineSampling()
         mainScope.launch {
             try {
                 windowManager.removeViewImmediate(sideLineView)
@@ -400,6 +412,7 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
     }
 
     private fun animateHideSideline() {
+        unregisterSidelineSampling()
         mainScope.launch {
             sideLineView.animate()
                 .translationX(sidelinePosX * SIDELINE_WIDTH.toFloat())
@@ -411,16 +424,85 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
     private fun animateShowSideline() {
         mainScope.launch {
             sideLineView.animate().translationX(0f).setDuration(300).start()
+            registerSidelineSampling()
         }
     }
     
     private fun hideSidelineView() {
         if (!isSidelineVisible) return
+        unregisterSidelineSampling()
         mainScope.launch {
             try {
                 windowManager.removeViewImmediate(sideLineView)
                 isSidelineVisible = false
             } catch (_: Exception) { }
+        }
+    }
+
+    private fun sidelineSamplingRect(): Rect? {
+        val density = resources.displayMetrics.density
+        val stripWidth = (32f * density).toInt().coerceAtLeast(16)
+        val left = if (sidelinePosX <= 0) 0 else (screenWidth - stripWidth).coerceAtLeast(0)
+        val right = (left + stripWidth).coerceAtMost(screenWidth)
+        val centerY = (screenHeight / 2 + wmLayoutParams.y).coerceIn(0, screenHeight)
+        val halfHeight = SIDELINE_HEIGHT / 2
+        val top = (centerY - halfHeight).coerceIn(0, (screenHeight - SIDELINE_HEIGHT).coerceAtLeast(0))
+        val bottom = (top + SIDELINE_HEIGHT).coerceAtMost(screenHeight)
+        if (bottom <= top || right <= left) return null
+        return Rect(left, top, right, bottom)
+    }
+
+    private fun ensureSamplingListener(): CompositionSamplingListener {
+        return samplingListener ?: object : CompositionSamplingListener(mainExecutor) {
+            override fun onSampleCollected(medianLuma: Float) {
+                sideLineView.setLightContent(medianLuma > 0.5f)
+            }
+        }.also { samplingListener = it }
+    }
+
+    private fun registerSidelineSampling() {
+        unregisterSidelineSampling()
+        if (!isSidelineVisible || isSidebarVisible || !showSideline) return
+        val rect = sidelineSamplingRect() ?: return
+        val viewRoot = sideLineView.viewRootImpl
+        val surfaceControl = viewRoot?.surfaceControl
+        if (surfaceControl != null && surfaceControl.isValid) {
+            val listener = ensureSamplingListener()
+            CompositionSamplingListener.register(
+                listener,
+                Display.DEFAULT_DISPLAY,
+                surfaceControl,
+                rect,
+            )
+            samplingRegistered = true
+        } else if (viewRoot != null) {
+            val cb = object : ViewRootImpl.SurfaceChangedCallback {
+                override fun surfaceCreated(t: SurfaceControl.Transaction) {
+                    sideLineView.post {
+                        viewRoot.removeSurfaceChangedCallback(this)
+                        if (samplingSurfaceCallback === this) samplingSurfaceCallback = null
+                        registerSidelineSampling()
+                    }
+                }
+
+                override fun surfaceReplaced(t: SurfaceControl.Transaction) {}
+                override fun surfaceDestroyed() {}
+            }
+            samplingSurfaceCallback = cb
+            viewRoot.addSurfaceChangedCallback(cb)
+        } else {
+            sideLineView.post { registerSidelineSampling() }
+        }
+    }
+
+    private fun unregisterSidelineSampling() {
+        samplingSurfaceCallback?.let { cb ->
+            sideLineView.viewRootImpl?.removeSurfaceChangedCallback(cb)
+            samplingSurfaceCallback = null
+        }
+        if (samplingRegistered) {
+            samplingListener?.let { CompositionSamplingListener.unregister(it) }
+            samplingRegistered = false
         }
     }
 
