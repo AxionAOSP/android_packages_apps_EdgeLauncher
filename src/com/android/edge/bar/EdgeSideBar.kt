@@ -335,6 +335,7 @@ class EdgeSideBar(
 
     private fun createComposeView(content: @Composable () -> Unit): ComposeView {
         return ComposeView(context).apply {
+            excludeFromScreenshots()
             repeatWhenAttached {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
                     setViewCompositionStrategy(

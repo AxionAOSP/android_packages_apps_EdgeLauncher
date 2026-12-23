@@ -102,6 +102,7 @@ class EdgeService : Service(), GestureListener.Callback, CoroutineScope {
         val gestureManager = MGestureManager(this@EdgeService, GestureListener(this@EdgeService))
         View(this).apply {
             background = AppCompatResources.getDrawable(this@EdgeService, R.drawable.ic_line)
+            excludeFromScreenshots()
             setOnTouchListener { _, event ->
                 gestureManager.onTouchEvent(event)
                 animate().alpha(ACTIVE_ALPHA).setDuration(FADE_DURATION).start()
